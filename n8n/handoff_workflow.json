@@ -1,0 +1,99 @@
+{
+  "name": "FundDesk AI - Human Advisor Handoff",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "funddesk-handoff",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "id": "webhook-trigger",
+      "name": "Handoff Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [240, 300]
+    },
+    {
+      "parameters": {
+        "channel": "#advisor-escalations",
+        "text": "=*New FundDesk AI Escalation* ({{ $json.body.ticket_ref }})\n*Session:* {{ $json.body.session_id }}\n*Category:* {{ $json.body.category }}\n*Reason:* {{ $json.body.reason }}\n*Best Score:* {{ $json.body.best_score }}\n*Question (masked):* {{ $json.body.question }}",
+        "otherOptions": {}
+      },
+      "id": "slack-alert",
+      "name": "Notify Advisor Slack",
+      "type": "n8n-nodes-base.slack",
+      "typeVersion": 2.2,
+      "position": [520, 200]
+    },
+    {
+      "parameters": {
+        "fromEmail": "alerts@funddesk.example",
+        "toEmail": "advisors@funddesk.example",
+        "subject": "=[FundDesk Handoff] {{ $json.body.ticket_ref }} - Advisor Follow-up Required",
+        "text": "=Ticket: {{ $json.body.ticket_ref }}\nSession: {{ $json.body.session_id }}\nReason: {{ $json.body.reason }}\nBest Score: {{ $json.body.best_score }}\nMasked Question: {{ $json.body.question }}\nCreated At: {{ $json.body.created_at }}"
+      },
+      "id": "email-alert",
+      "name": "Send Advisor Email",
+      "type": "n8n-nodes-base.emailSend",
+      "typeVersion": 2.1,
+      "position": [520, 400]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={\"ok\": true, \"ticket_ref\": \"{{ $json.body.ticket_ref }}\"}",
+        "options": {}
+      },
+      "id": "webhook-response",
+      "name": "Respond to Webhook",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [780, 300]
+    }
+  ],
+  "connections": {
+    "Handoff Webhook": {
+      "main": [
+        [
+          {
+            "node": "Notify Advisor Slack",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Send Advisor Email",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Notify Advisor Slack": {
+      "main": [
+        [
+          {
+            "node": "Respond to Webhook",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Send Advisor Email": {
+      "main": [
+        [
+          {
+            "node": "Respond to Webhook",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1"
+  }
+}

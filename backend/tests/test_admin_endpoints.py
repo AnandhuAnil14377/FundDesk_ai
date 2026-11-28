@@ -1,0 +1,174 @@
+"""Tests for /ingest, /feedback, /admin/stats, and /admin/conversations."""
+
+from datetime import datetime, timezone
+from types import SimpleNamespace
+from unittest.mock import MagicMock
+
+from fastapi.testclient import TestClient
+
+from app import main as app_main
+from app.config import Settings
+from app.ingest import IngestSummary
+
+
+def _settings(**overrides) -> Settings:
+    defaults = {
+        "_env_file": None,
+        "DATABASE_URL": "",
+        "GEMINI_API_KEY": "test-key",
+        "ADMIN_API_KEY": "secret-admin-key",
+    }
+    defaults.update(overrides)
+    return Settings(**defaults)
+
+
+def test_ingest_endpoint_enforces_admin_key(monkeypatch) -> None:
+    settings = _settings()
+    app = app_main.create_app(settings)
+    app.dependency_overrides[app_main.get_settings] = lambda: settings
+    app.dependency_overrides[app_main.get_db_session] = lambda: MagicMock()
+
+    monkeypatch.setattr(app_main, "get_embedding_client", lambda s: MagicMock())
+    monkeypatch.setattr(
+        app_main,
+        "ingest_directory",
+        lambda **kwargs: IngestSummary(
+            files_discovered=24,
+            files_updated=2,
+            files_skipped=22,
+            chunks_written=6,
+        ),
+    )
+
+    with TestClient(app) as client:
+        unauth = client.post("/ingest")
+        assert unauth.status_code == 401
+
+        wrong = client.post("/ingest", headers={"X-Admin-Key": "wrong"})
+        assert wrong.status_code == 401
+
+        ok = client.post("/ingest", headers={"X-Admin-Key": "secret-admin-key"})
+        assert ok.status_code == 200
+        assert ok.json()["files_discovered"] == 24
+        assert ok.json()["chunks_written"] == 6
+
+
+def test_feedback_endpoint_records_rating_and_404s_missing(monkeypatch) -> None:
+    settings = _settings()
+    app = app_main.create_app(settings)
+    fake_db = MagicMock()
+    app.dependency_overrides[app_main.get_settings] = lambda: settings
+    app.dependency_overrides[app_main.get_db_session] = lambda: fake_db
+
+    monkeypatch.setattr(
+        app_main,
+        "update_conversation_feedback",
+        lambda session, conversation_id, rating: SimpleNamespace(id=conversation_id)
+        if conversation_id == 10
+        else None,
+    )
+
+    with TestClient(app) as client:
+        ok = client.post("/feedback", json={"conversation_id": 10, "rating": 1})
+        assert ok.status_code == 200
+        assert ok.json() == {"conversation_id": 10, "rating": 1}
+
+        missing = client.post("/feedback", json={"conversation_id": 999, "rating": -1})
+        assert missing.status_code == 404
+
+
+def test_admin_stats_and_conversations_endpoints() -> None:
+    settings = _settings()
+    app = app_main.create_app(settings)
+
+    now = datetime.now(timezone.utc)
+    fake_logs = [
+        SimpleNamespace(
+            id=2,
+            session_id="s1",
+            question="Can I pledge crypto ETF?",
+            category="faq",
+            best_score=0.61,
+            answer="An advisor will contact you.",
+            sources_json=[],
+            latency_ms=420,
+            tokens_used=120,
+            handed_off=True,
+            handoff_reason="low_retrieval_confidence",
+            output_guard_passed=None,
+            feedback=-1,
+            created_at=now,
+        ),
+        SimpleNamespace(
+            id=1,
+            session_id="s1",
+            question="How do I pause my SIP?",
+            category="faq",
+            best_score=0.91,
+            answer="Pause 10 days before debit.",
+            sources_json=[{"doc_title": "Pausing SIP", "source_path": "04.md", "section_heading": "Pause", "score": 0.91}],
+            latency_ms=880,
+            tokens_used=250,
+            handed_off=False,
+            handoff_reason=None,
+            output_guard_passed=True,
+            feedback=1,
+            created_at=now,
+        ),
+    ]
+    fake_eval = SimpleNamespace(
+        run_id="eval-abc123",
+        model_name="gemini-3.5-flash",
+        embedding_model="models/gemini-embedding-001",
+        chunk_size=500,
+        top_k=4,
+        min_score=0.75,
+        total_cases=60,
+        retrieval_hit_rate=0.97,
+        answer_correctness=0.91,
+        faithfulness=0.97,
+        guardrail_accuracy=0.96,
+        hallucination_rate=0.03,
+        avg_latency_ms=1450.0,
+        cost_per_100_usd=0.025,
+        passed=True,
+        created_at=now,
+    )
+
+    class _FakeSession:
+        def __init__(self) -> None:
+            self._call = 0
+
+        def execute(self, stmt):
+            self._call += 1
+            sql_text = str(stmt)
+            if "count(" in sql_text.lower():
+                return SimpleNamespace(scalar_one=lambda: len(fake_logs))
+            if "eval_runs" in sql_text.lower():
+                return SimpleNamespace(scalar_one_or_none=lambda: fake_eval)
+            return SimpleNamespace(scalars=lambda: fake_logs)
+
+    app.dependency_overrides[app_main.get_settings] = lambda: settings
+    app.dependency_overrides[app_main.get_db_session] = lambda: _FakeSession()
+
+    with TestClient(app) as client:
+        unauth_stats = client.get("/admin/stats")
+        assert unauth_stats.status_code == 401
+
+        stats = client.get("/admin/stats", headers={"X-Admin-Key": "secret-admin-key"})
+        assert stats.status_code == 200
+        body = stats.json()
+        assert body["total_questions"] == 2
+        assert body["answered_pct"] == 50.0
+        assert body["handoff_pct"] == 50.0
+        assert body["thumbs_up_pct"] == 50.0
+        assert len(body["top_unanswered"]) == 1
+        assert body["latest_eval_run"]["run_id"] == "eval-abc123"
+
+        convs = client.get(
+            "/admin/conversations?limit=10&offset=0",
+            headers={"X-Admin-Key": "secret-admin-key"},
+        )
+        assert convs.status_code == 200
+        assert convs.json()["total"] == 2
+        assert len(convs.json()["items"]) == 2

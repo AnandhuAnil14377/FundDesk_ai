@@ -1,0 +1,87 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="620" viewBox="0 0 1200 620">
+  <defs>
+    <style>
+      .bg { fill: #f8fafc; }
+      .title { font: 700 22px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; fill: #0f172a; }
+      .sub { font: 400 13px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; fill: #475569; }
+      .box { fill: #ffffff; stroke: #cbd5e1; stroke-width: 1.5; rx: 12; }
+      .accent { fill: #ecfdf5; stroke: #10b981; stroke-width: 1.5; rx: 12; }
+      .warn { fill: #fffbeb; stroke: #f59e0b; stroke-width: 1.5; rx: 12; }
+      .handoff { fill: #eef2ff; stroke: #6366f1; stroke-width: 1.5; rx: 12; }
+      .dark { fill: #0f172a; rx: 12; }
+      .h { font: 600 14px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; fill: #0f172a; }
+      .h-white { font: 600 14px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; fill: #ffffff; }
+      .p { font: 400 12px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; fill: #334155; }
+      .p-white { font: 400 12px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; fill: #cbd5e1; }
+      .arrow { stroke: #64748b; stroke-width: 2; fill: none; marker-end: url(#m); }
+    </style>
+    <marker id="m" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#64748b"/>
+    </marker>
+  </defs>
+
+  <rect width="1200" height="620" class="bg"/>
+  <text x="40" y="46" class="title">FundDesk AI — RAG Support Agent Architecture</text>
+  <text x="40" y="68" class="sub">Input Guardrails • Supabase pgvector Retrieval • Confidence Gate • Output Compliance Audit • n8n Handoff</text>
+
+  <!-- Frontend -->
+  <rect x="40" y="120" width="210" height="120" class="dark"/>
+  <text x="60" y="152" class="h-white">React + Vite Frontend</text>
+  <text x="60" y="176" class="p-white">• ChatWidget (thumbs up/down)</text>
+  <text x="60" y="196" class="p-white">• AdminDashboard (KPIs, logs)</text>
+  <text x="60" y="216" class="p-white">• Deployed on Vercel</text>
+
+  <!-- FastAPI / Input Guard -->
+  <rect x="300" y="110" width="230" height="140" class="warn"/>
+  <text x="320" y="142" class="h">1. FastAPI + Input Guardrail</text>
+  <text x="320" y="166" class="p">• Regex PII masking (PAN/Aadhaar/Bank)</text>
+  <text x="320" y="186" class="p">• Heuristic + LLM 5-way classifier:</text>
+  <text x="320" y="206" class="p">  faq | personal_advice | out_of_scope</text>
+  <text x="320" y="226" class="p">  sensitive_data | prompt_injection</text>
+
+  <!-- Retriever -->
+  <rect x="585" y="110" width="240" height="140" class="accent"/>
+  <text x="605" y="142" class="h">2. pgvector + Confidence Gate</text>
+  <text x="605" y="166" class="p">• Embed query (768-dim cosine)</text>
+  <text x="605" y="186" class="p">• Top-4 chunks from document_chunks</text>
+  <text x="605" y="206" class="p">• Gate: best_score &gt;= MIN_SCORE (0.805)</text>
+  <text x="605" y="226" class="p">• Below threshold → Advisor Handoff</text>
+
+  <!-- Answer + Output Guard -->
+  <rect x="880" y="110" width="275" height="140" class="box"/>
+  <text x="900" y="142" class="h">3. Grounded Answer &amp; Output Guard</text>
+  <text x="900" y="166" class="p">• LLM answers strictly from chunks (&lt;=120w)</text>
+  <text x="900" y="186" class="p">• Output check: groundedness, no fund</text>
+  <text x="900" y="206" class="p">  picks, no return promises</text>
+  <text x="900" y="226" class="p">• Retry once on fail → else Handoff</text>
+
+  <!-- Supabase -->
+  <rect x="300" y="340" width="380" height="140" class="box"/>
+  <text x="320" y="372" class="h">Supabase PostgreSQL + pgvector</text>
+  <text x="320" y="396" class="p">• document_chunks (125 chunks from 39 financial docs)</text>
+  <text x="320" y="416" class="p">• conversation_logs (masked PII, sources, latency, feedback)</text>
+  <text x="320" y="436" class="p">• handoff_tickets (FD-* escalation tickets)</text>
+  <text x="320" y="456" class="p">• eval_runs (75-case golden_set metrics)</text>
+
+  <!-- n8n Handoff -->
+  <rect x="740" y="340" width="415" height="140" class="handoff"/>
+  <text x="760" y="372" class="h">n8n Handoff Workflow</text>
+  <text x="760" y="396" class="p">• POST /webhook/funddesk-handoff (masked payload)</text>
+  <text x="760" y="416" class="p">• Slack #advisor-escalations alert + Advisor email</text>
+  <text x="760" y="436" class="p">• User receives ticket ref &amp; specialist callback notice</text>
+  <text x="760" y="456" class="p">• Unanswered queries grouped on Admin Dashboard</text>
+
+  <!-- Ingest + Evals footer -->
+  <rect x="40" y="515" width="1115" height="70" class="box"/>
+  <text x="60" y="544" class="h">Offline Pipelines &amp; CI</text>
+  <text x="60" y="566" class="p">ingest.py (500-token chunks, 80 overlap, SHA-256 skip unchanged)  |  evals/run_evals.py (75-case golden_set.jsonl)  |  GitHub Actions CI + Render + Vercel</text>
+
+  <!-- Arrows -->
+  <line x1="250" y1="180" x2="296" y2="180" class="arrow"/>
+  <line x1="530" y1="180" x2="581" y2="180" class="arrow"/>
+  <line x1="825" y1="180" x2="876" y2="180" class="arrow"/>
+  <line x1="415" y1="250" x2="415" y2="336" class="arrow"/>
+  <line x1="705" y1="250" x2="580" y2="336" class="arrow"/>
+  <line x1="740" y1="250" x2="860" y2="336" class="arrow"/>
+  <line x1="1015" y1="250" x2="960" y2="336" class="arrow"/>
+</svg>
