@@ -114,12 +114,17 @@ export async function sendChatMessage(
 
 export async function submitFeedback(
   conversationId: number,
-  rating: 1 | -1
+  rating: 1 | -1,
+  sessionId?: string
 ): Promise<void> {
   const response = await fetch(`${API_BASE_URL}/feedback`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ conversation_id: conversationId, rating }),
+    body: JSON.stringify({
+      conversation_id: conversationId,
+      rating,
+      session_id: sessionId,
+    }),
   });
   if (!response.ok) {
     throw new Error(`Feedback request failed (${response.status})`);

@@ -141,7 +141,7 @@ export function ChatWidget() {
       )
     );
     try {
-      await submitFeedback(msg.conversationId, rating);
+      await submitFeedback(msg.conversationId, rating, sessionId);
     } catch {
       // Keep UI responsive even if feedback call fails transiently
     }

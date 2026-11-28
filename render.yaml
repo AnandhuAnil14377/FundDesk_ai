@@ -38,6 +38,8 @@ services:
         value: "0.805"
       - key: ADMIN_API_KEY
         sync: false
+      - key: RATE_LIMIT_PER_MINUTE
+        value: "30"
       - key: N8N_WEBHOOK_URL
         sync: false
       - key: CORS_ORIGINS

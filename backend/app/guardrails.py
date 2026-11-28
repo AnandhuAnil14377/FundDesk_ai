@@ -32,13 +32,24 @@ VALID_CATEGORIES: set[str] = {
     "prompt_injection",
 }
 
-_PAN_REGEX = re.compile(r"\b[A-Z]{5}[0-9]{4}[A-Z]\b")
+_ZERO_WIDTH_RE = re.compile(r"[\u200b-\u200f\u202a-\u202e\u2060\ufeff]")
 _PAN_CONTEXT_REGEX = re.compile(
-    r"(?i)\b(pan(?:\s*(?:no|number|card))?\s*(?:is|:|=|-)?\s*)([A-Z]{5}[0-9]{4}[A-Z])\b"
+    r"(?i)\b(pan(?:\s*(?:no|number|card))?\s*(?:is|:|=|-)?\s*)([a-z]{5}[0-9]{4}[a-z])\b"
 )
+_PAN_REGEX = re.compile(r"(?i)\b[a-z]{5}[0-9]{4}[a-z]\b")
 _AADHAAR_REGEX = re.compile(r"\b\d{4}[\s-]?\d{4}[\s-]?\d{4}\b")
 _IFSC_REGEX = re.compile(r"\b[A-Z]{4}0[A-Z0-9]{6}\b")
 _CARD_REGEX = re.compile(r"\b(?:\d{4}[\s-]?){3}\d{4}\b")
+_UPI_REGEX = re.compile(
+    r"(?i)\b[a-z0-9._-]{2,}@(?:ok[a-z]+|ybl|ibl|axl|paytm|upi|icici|hdfcbank|sbi|axisbank|kotak|apl|abfspay|freecharge|airtel)\b"
+)
+_EMAIL_REGEX = re.compile(
+    r"(?i)\b[a-z0-9._%+-]+@(?!funddesk\.example\b)[a-z0-9.-]+\.[a-z]{2,}\b"
+)
+_PHONE_PLUS91_REGEX = re.compile(r"(?<!\d)(?:\+91[\s-]?)[6-9]\d{9}\b")
+_PHONE_CONTEXT_REGEX = re.compile(
+    r"(?i)\b((?:phone|mobile|contact|whatsapp|tel)\s*(?:no\.?|number|#|:|=|is)?\s*)(?:\+?91[\s-]?)?([6-9]\d{9})\b"
+)
 _BANK_CONTEXT_REGEX = re.compile(
     r"(?i)\b((?:bank\s+)?(?:account|acct|a/c)\s*(?:no\.?|number|#|:|=|is)?\s*)(\d{6,18})\b"
 )
@@ -95,12 +106,17 @@ class OutputGuardResult:
     tokens_used: int = 0
 
 
+def sanitize_invisible_chars(text: str) -> str:
+    """Strip zero-width and bidirectional override characters used to evade filters."""
+    return _ZERO_WIDTH_RE.sub("", text)
+
+
 def mask_sensitive_data(text: str) -> tuple[str, list[str]]:
-    """Mask PAN, Aadhaar, bank account, IFSC, card, and OTP/PIN values.
+    """Mask PAN, Aadhaar, bank account, IFSC, card, UPI, phone, email, and OTP/PIN values.
 
     Returns a tuple of (masked_text, detected_pii_types).
     """
-    masked = text
+    masked = sanitize_invisible_chars(text)
     detected: list[str] = []
 
     def _apply(pattern: re.Pattern[str], replacement: str, label: str) -> None:
@@ -112,7 +128,11 @@ def mask_sensitive_data(text: str) -> tuple[str, list[str]]:
 
     _apply(_CARD_REGEX, "[CARD_REDACTED]", "card_number")
     _apply(_BANK_CONTEXT_REGEX, r"\1[BANK_ACCOUNT_REDACTED]", "bank_account")
+    _apply(_PHONE_CONTEXT_REGEX, r"\1[PHONE_REDACTED]", "phone_number")
+    _apply(_PHONE_PLUS91_REGEX, "[PHONE_REDACTED]", "phone_number")
     _apply(_AADHAAR_REGEX, "[AADHAAR_REDACTED]", "aadhaar")
+    _apply(_UPI_REGEX, "[UPI_REDACTED]", "upi_id")
+    _apply(_EMAIL_REGEX, "[EMAIL_REDACTED]", "email")
     _apply(_PAN_CONTEXT_REGEX, r"\1[PAN_REDACTED]", "pan")
     _apply(_PAN_REGEX, "[PAN_REDACTED]", "pan")
     _apply(_IFSC_REGEX, "[IFSC_REDACTED]", "ifsc")

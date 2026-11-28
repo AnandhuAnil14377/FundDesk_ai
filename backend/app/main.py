@@ -1,14 +1,18 @@
 """FastAPI application exposing FundDesk AI support and admin endpoints."""
 
-from collections import defaultdict
+from collections import defaultdict, deque
 from collections.abc import AsyncGenerator, Generator
 from contextlib import asynccontextmanager
 import hmac
+import logging
 import re
+import threading
+import time
 from typing import Any, Literal
 
-from fastapi import Depends, FastAPI, Header, HTTPException, Query
+from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
@@ -26,11 +30,41 @@ from app.db import (
 from app.embeddings import get_embedding_client
 from app.ingest import ingest_directory
 
+logger = logging.getLogger("funddesk.api")
+
+_SESSION_ID_PATTERN = r"^[a-zA-Z0-9_-]{1,128}$"
+
+
+class _SlidingWindowLimiter:
+    """Thread-safe per-IP sliding-window rate limiter."""
+
+    def __init__(self, max_requests: int, window_seconds: int = 60) -> None:
+        self.max_requests = max_requests
+        self.window_seconds = window_seconds
+        self._hits: dict[str, deque[float]] = defaultdict(deque)
+        self._lock = threading.Lock()
+
+    def check(self, client_key: str) -> None:
+        if self.max_requests <= 0:
+            return
+        now = time.monotonic()
+        cutoff = now - self.window_seconds
+        with self._lock:
+            bucket = self._hits[client_key]
+            while bucket and bucket[0] < cutoff:
+                bucket.popleft()
+            if len(bucket) >= self.max_requests:
+                raise HTTPException(
+                    status_code=429,
+                    detail="Rate limit exceeded. Please wait a minute and try again.",
+                )
+            bucket.append(now)
+
 
 class ChatRequest(BaseModel):
     """Incoming chat message payload."""
 
-    session_id: str = Field(..., min_length=1, max_length=128)
+    session_id: str = Field(..., pattern=_SESSION_ID_PATTERN)
     message: str = Field(..., min_length=1, max_length=4000)
 
 
@@ -70,6 +104,7 @@ class FeedbackRequest(BaseModel):
 
     conversation_id: int = Field(..., gt=0)
     rating: Literal[1, -1]
+    session_id: str | None = Field(default=None, pattern=_SESSION_ID_PATTERN)
 
 
 class FeedbackResponse(BaseModel):
@@ -165,21 +200,24 @@ def _normalize_question_key(text: str) -> str:
     return re.sub(r"\s+", " ", cleaned).strip()
 
 
+def _client_ip(request: Request) -> str:
+    forwarded = request.headers.get("x-forwarded-for", "").split(",")[0].strip()
+    if forwarded:
+        return forwarded
+    return request.client.host if request.client else "unknown"
+
+
 def _require_admin_key(
     x_admin_key: str | None,
     settings: Settings,
-    *,
-    required_even_if_unset: bool = False,
 ) -> None:
-    """Validate X-Admin-Key header against configured ADMIN_API_KEY."""
+    """Fail-closed validation of X-Admin-Key against configured ADMIN_API_KEY."""
     expected_key = settings.admin_api_key.strip()
     if not expected_key:
-        if required_even_if_unset:
-            raise HTTPException(
-                status_code=503,
-                detail="ADMIN_API_KEY is not configured on the server.",
-            )
-        return
+        raise HTTPException(
+            status_code=503,
+            detail="ADMIN_API_KEY is not configured on the server.",
+        )
     if not x_admin_key or not hmac.compare_digest(x_admin_key.strip(), expected_key):
         raise HTTPException(status_code=401, detail="Invalid or missing admin key.")
 
@@ -187,6 +225,7 @@ def _require_admin_key(
 def create_app(settings: Settings | None = None) -> FastAPI:
     """Create and configure the FastAPI application instance."""
     cfg = settings or get_settings()
+    rate_limiter = _SlidingWindowLimiter(max_requests=cfg.rate_limit_per_minute)
 
     @asynccontextmanager
     async def app_lifespan(_app: FastAPI) -> AsyncGenerator[None, None]:
@@ -197,16 +236,34 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     application = FastAPI(
         title="FundDesk AI Support API",
-        version="0.3.0",
+        version="0.3.1",
         lifespan=app_lifespan,
     )
     application.add_middleware(
         CORSMiddleware,
         allow_origins=cfg.cors_origins_list(),
-        allow_credentials=True,
-        allow_methods=["*"],
-        allow_headers=["*"],
+        allow_credentials=False,
+        allow_methods=["GET", "POST", "OPTIONS"],
+        allow_headers=["Content-Type", "X-Admin-Key"],
     )
+
+    @application.middleware("http")
+    async def add_security_headers(request: Request, call_next):  # type: ignore[no-untyped-def]
+        response = await call_next(request)
+        response.headers["X-Content-Type-Options"] = "nosniff"
+        response.headers["X-Frame-Options"] = "DENY"
+        response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
+        if request.url.path != "/health":
+            response.headers["Cache-Control"] = "no-store"
+        return response
+
+    @application.exception_handler(Exception)
+    async def safe_exception_handler(_request: Request, exc: Exception) -> JSONResponse:
+        logger.exception("Unhandled error in FundDesk API: %s", type(exc).__name__)
+        return JSONResponse(
+            status_code=500,
+            content={"detail": "Internal server error. Please try again shortly."},
+        )
 
     @application.get("/health")
     def health() -> dict[str, str]:
@@ -215,11 +272,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @application.post("/chat", response_model=ChatResponse)
     def chat(
+        request: Request,
         payload: ChatRequest,
         session: Session = Depends(get_db_session),
         app_settings: Settings = Depends(get_settings),
     ) -> ChatResponse:
         """Process an investor question through guardrails, RAG, and handoff."""
+        rate_limiter.check(_client_ip(request))
         if not payload.message.strip():
             raise HTTPException(status_code=422, detail="Message must not be empty.")
 
@@ -255,7 +314,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         app_settings: Settings = Depends(get_settings),
     ) -> IngestResponse:
         """Re-index backend/data/docs into pgvector (admin key required)."""
-        _require_admin_key(x_admin_key, app_settings, required_even_if_unset=True)
+        _require_admin_key(x_admin_key, app_settings)
 
         embedding_client = get_embedding_client(app_settings)
         summary = ingest_directory(
@@ -274,10 +333,18 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @application.post("/feedback", response_model=FeedbackResponse)
     def submit_feedback(
+        request: Request,
         payload: FeedbackRequest,
         session: Session = Depends(get_db_session),
     ) -> FeedbackResponse:
         """Record thumbs-up (1) or thumbs-down (-1) on a logged answer."""
+        rate_limiter.check(_client_ip(request))
+        entry = session.get(ConversationLog, payload.conversation_id)
+        if entry is None:
+            raise HTTPException(status_code=404, detail="Conversation log not found.")
+        if payload.session_id is not None and entry.session_id != payload.session_id:
+            raise HTTPException(status_code=403, detail="Session mismatch for feedback.")
+
         updated = update_conversation_feedback(
             session=session,
             conversation_id=payload.conversation_id,
@@ -299,6 +366,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     ) -> AdminStatsResponse:
         """Return KPI totals, grouped unanswered questions, and latest eval run."""
         _require_admin_key(x_admin_key, app_settings)
+
         logs = list(
             session.execute(
                 select(ConversationLog).order_by(ConversationLog.created_at.desc())
@@ -398,6 +466,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     ) -> ConversationsResponse:
         """Return paginated conversation logs with optional filters."""
         _require_admin_key(x_admin_key, app_settings)
+
         stmt = select(ConversationLog)
         count_stmt = select(func.count()).select_from(ConversationLog)
 

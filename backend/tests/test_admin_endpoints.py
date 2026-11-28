@@ -53,10 +53,15 @@ def test_ingest_endpoint_enforces_admin_key(monkeypatch) -> None:
         assert ok.json()["chunks_written"] == 6
 
 
-def test_feedback_endpoint_records_rating_and_404s_missing(monkeypatch) -> None:
+def test_feedback_endpoint_records_rating_and_enforces_session(monkeypatch) -> None:
     settings = _settings()
     app = app_main.create_app(settings)
     fake_db = MagicMock()
+    fake_db.get.side_effect = (
+        lambda model, cid: SimpleNamespace(id=10, session_id="sess-owner")
+        if cid == 10
+        else None
+    )
     app.dependency_overrides[app_main.get_settings] = lambda: settings
     app.dependency_overrides[app_main.get_db_session] = lambda: fake_db
 
@@ -69,12 +74,49 @@ def test_feedback_endpoint_records_rating_and_404s_missing(monkeypatch) -> None:
     )
 
     with TestClient(app) as client:
-        ok = client.post("/feedback", json={"conversation_id": 10, "rating": 1})
+        ok = client.post(
+            "/feedback",
+            json={"conversation_id": 10, "rating": 1, "session_id": "sess-owner"},
+        )
         assert ok.status_code == 200
         assert ok.json() == {"conversation_id": 10, "rating": 1}
 
+        mismatch = client.post(
+            "/feedback",
+            json={"conversation_id": 10, "rating": -1, "session_id": "other-session"},
+        )
+        assert mismatch.status_code == 403
+
         missing = client.post("/feedback", json={"conversation_id": 999, "rating": -1})
         assert missing.status_code == 404
+
+
+def test_admin_routes_fail_closed_when_key_unset_and_rate_limit_applies() -> None:
+    settings = _settings(ADMIN_API_KEY="", RATE_LIMIT_PER_MINUTE=2)
+    app = app_main.create_app(settings)
+    app.dependency_overrides[app_main.get_settings] = lambda: settings
+    app.dependency_overrides[app_main.get_db_session] = lambda: MagicMock()
+
+    with TestClient(app) as client:
+        stats = client.get("/admin/stats")
+        assert stats.status_code == 503
+        assert stats.headers["x-content-type-options"] == "nosniff"
+        assert stats.headers["x-frame-options"] == "DENY"
+        assert stats.headers["cache-control"] == "no-store"
+
+        bad_sid = client.post(
+            "/chat",
+            json={"session_id": "bad session\nlog", "message": "hello"},
+        )
+        assert bad_sid.status_code == 422
+
+        # Rate limit check (limit=2/min)
+        r1 = client.post("/feedback", json={"conversation_id": 1, "rating": 1})
+        r2 = client.post("/feedback", json={"conversation_id": 1, "rating": 1})
+        r3 = client.post("/feedback", json={"conversation_id": 1, "rating": 1})
+        assert r1.status_code != 429
+        assert r2.status_code != 429
+        assert r3.status_code == 429
 
 
 def test_admin_stats_and_conversations_endpoints() -> None:

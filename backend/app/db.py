@@ -216,6 +216,15 @@ def init_db(engine: Engine) -> None:
                 "ON document_chunks USING hnsw (embedding vector_cosine_ops)"
             )
         )
+        for table_name in (
+            "document_chunks",
+            "conversation_logs",
+            "handoff_tickets",
+            "eval_runs",
+        ):
+            conn.execute(
+                text(f"ALTER TABLE {table_name} ENABLE ROW LEVEL SECURITY")
+            )
 
 
 def check_db_connection(engine: Engine) -> bool:

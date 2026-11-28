@@ -53,6 +53,7 @@ class Settings(BaseSettings):
     n8n_webhook_url: str = Field(default="", alias="N8N_WEBHOOK_URL")
     n8n_timeout_seconds: float = Field(default=5.0, gt=0.0, alias="N8N_TIMEOUT_SECONDS")
     admin_api_key: str = Field(default="", alias="ADMIN_API_KEY")
+    rate_limit_per_minute: int = Field(default=30, ge=0, alias="RATE_LIMIT_PER_MINUTE")
     cors_origins: str = Field(
         default="http://localhost:5173,http://127.0.0.1:5173",
         alias="CORS_ORIGINS",
