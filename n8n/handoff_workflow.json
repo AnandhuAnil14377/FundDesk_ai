@@ -1,4 +1,5 @@
 {
+  "id": "JhSXFJybSn7jDITp",
   "name": "FundDesk AI - Human Advisor Handoff",
   "nodes": [
     {
@@ -12,11 +13,13 @@
       "name": "Handoff Webhook",
       "type": "n8n-nodes-base.webhook",
       "typeVersion": 2,
+      "webhookId": "funddesk-handoff",
       "position": [240, 300]
     },
     {
       "parameters": {
         "channel": "#advisor-escalations",
+        "select": "channel",
         "text": "=*New FundDesk AI Escalation* ({{ $json.body.ticket_ref }})\n*Session:* {{ $json.body.session_id }}\n*Category:* {{ $json.body.category }}\n*Reason:* {{ $json.body.reason }}\n*Best Score:* {{ $json.body.best_score }}\n*Question (masked):* {{ $json.body.question }}",
         "otherOptions": {}
       },
@@ -24,7 +27,8 @@
       "name": "Notify Advisor Slack",
       "type": "n8n-nodes-base.slack",
       "typeVersion": 2.2,
-      "position": [520, 200]
+      "position": [520, 140],
+      "disabled": true
     },
     {
       "parameters": {
@@ -37,7 +41,8 @@
       "name": "Send Advisor Email",
       "type": "n8n-nodes-base.emailSend",
       "typeVersion": 2.1,
-      "position": [520, 400]
+      "position": [520, 460],
+      "disabled": true
     },
     {
       "parameters": {
@@ -65,24 +70,7 @@
             "node": "Send Advisor Email",
             "type": "main",
             "index": 0
-          }
-        ]
-      ]
-    },
-    "Notify Advisor Slack": {
-      "main": [
-        [
-          {
-            "node": "Respond to Webhook",
-            "type": "main",
-            "index": 0
-          }
-        ]
-      ]
-    },
-    "Send Advisor Email": {
-      "main": [
-        [
+          },
           {
             "node": "Respond to Webhook",
             "type": "main",
