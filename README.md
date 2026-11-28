@@ -37,6 +37,10 @@ flowchart LR
 
 ## 3. Demo
 
+![FundDesk AI Walkthrough](docs/demo.gif)
+
+*Full MP4 recording (2.0 MB): [docs/demo.mp4](docs/demo.mp4)*
+
 - **Support Chat (`http://127.0.0.1:5173` — Support Chat tab)**:
   - Verified FAQ answers show similarity match %, inline document citations, source chips, thumbs-up/down feedback (`POST /feedback`), and the mandatory SEBI risk disclaimer.
   - Personal advice, out-of-scope, prompt injection, and PII inputs trigger category badges (`Advice Refused`, `Out of Scope`, `Injection Blocked`, `PII Masked`).
