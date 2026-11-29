@@ -161,6 +161,9 @@ export async function streamChatMessage(
   });
 
   if (!response.ok) {
+    if (response.status === 404 || response.status === 405) {
+      return sendChatMessage(sessionId, message);
+    }
     const detail = await response.text();
     throw new Error(
       `Chat stream failed (${response.status}): ${detail || response.statusText}`
@@ -322,6 +325,9 @@ export async function fetchAdminTickets(params: {
     `${API_BASE_URL}/admin/tickets?${query.toString()}`,
     { headers: adminHeaders(params.adminKey) }
   );
+  if (response.status === 404) {
+    return { total: 0, items: [] };
+  }
   if (!response.ok) {
     throw new Error(
       response.status === 401
