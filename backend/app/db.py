@@ -80,6 +80,10 @@ class ConversationLog(Base):
     handoff_reason: Mapped[str | None] = mapped_column(String(255), nullable=True)
     output_guard_passed: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
     feedback: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    question_embedding: Mapped[list[float] | None] = mapped_column(
+        Vector(get_settings().embedding_dim),
+        nullable=True,
+    )
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
         nullable=False,
@@ -200,6 +204,7 @@ def create_session_factory(engine: Engine) -> sessionmaker[Session]:
 
 def init_db(engine: Engine) -> None:
     """Enable pgvector extension, create tables, and ensure cosine HNSW index exists."""
+    dim = get_settings().embedding_dim
     with engine.begin() as conn:
         conn.execute(text("CREATE EXTENSION IF NOT EXISTS vector"))
     Base.metadata.create_all(bind=engine)
@@ -208,6 +213,12 @@ def init_db(engine: Engine) -> None:
             text(
                 "ALTER TABLE conversation_logs "
                 "ADD COLUMN IF NOT EXISTS feedback INTEGER"
+            )
+        )
+        conn.execute(
+            text(
+                "ALTER TABLE conversation_logs "
+                f"ADD COLUMN IF NOT EXISTS question_embedding vector({dim})"
             )
         )
         conn.execute(
@@ -281,6 +292,14 @@ def upsert_document_chunks(
     return len(records), False
 
 
+def fetch_all_chunks(session: Session) -> list[DocumentChunk]:
+    """Return all stored document chunks for lexical BM25 scoring."""
+    rows = session.execute(select(DocumentChunk)).scalars()
+    if rows is None:
+        return []
+    return list(rows)
+
+
 def search_similar_chunks(
     session: Session,
     query_embedding: list[float],
@@ -316,6 +335,7 @@ def create_conversation_log(
     handed_off: bool,
     handoff_reason: str | None = None,
     output_guard_passed: bool | None = None,
+    question_embedding: list[float] | None = None,
 ) -> ConversationLog:
     """Persist a masked conversation turn in PostgreSQL."""
     entry = ConversationLog(
@@ -331,6 +351,7 @@ def create_conversation_log(
         handed_off=handed_off,
         handoff_reason=handoff_reason,
         output_guard_passed=output_guard_passed,
+        question_embedding=question_embedding,
     )
     session.add(entry)
     return entry
@@ -418,3 +439,19 @@ def update_conversation_feedback(
         return None
     entry.feedback = rating
     return entry
+
+
+def update_handoff_ticket_status(
+    session: Session,
+    *,
+    ticket_ref: str,
+    status: str,
+) -> HandoffTicket | None:
+    """Update the workflow status of an advisor handoff ticket."""
+    ticket = session.execute(
+        select(HandoffTicket).where(HandoffTicket.ticket_ref == ticket_ref)
+    ).scalar_one_or_none()
+    if ticket is None:
+        return None
+    ticket.status = status
+    return ticket

@@ -1,0 +1,86 @@
+name: Golden Set Eval Gate
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - "backend/app/prompts.py"
+      - "backend/app/ingest.py"
+      - "backend/app/retriever.py"
+      - "backend/app/guardrails.py"
+      - "backend/app/agent.py"
+      - "backend/data/docs/**"
+      - "backend/evals/**"
+      - ".github/workflows/eval-gate.yml"
+  workflow_dispatch:
+
+jobs:
+  golden-set-gate:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: backend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: backend/requirements.txt
+      - name: Install backend dependencies
+        run: pip install -r requirements.txt
+      - name: Verify golden_set.jsonl distribution and offline runner
+        run: pytest -v evals/test_evals.py
+      - name: Run live golden_set.jsonl CI gate (faithfulness >= 0.90, guardrail_accuracy >= 0.95)
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+        run: |
+          if [ -z "$DATABASE_URL" ] || [ -z "$GEMINI_API_KEY" ]; then
+            echo "DATABASE_URL and GEMINI_API_KEY secrets are required for live PR eval gating."
+            exit 1
+          fi
+          python -m evals.run_evals \
+            --ci-gate \
+            --min-retrieval 0.85 \
+            --min-correctness 0.80 \
+            --min-faithfulness 0.90 \
+            --min-guardrail 0.95 \
+            --pace-seconds 1.0 \
+            --output-json eval-report.json
+      - name: Publish eval gate summary
+        if: always() && hashFiles('backend/eval-report.json') != ''
+        run: |
+          python - <<'PY'
+          import json, os
+          from pathlib import Path
+
+          report = json.loads(Path("eval-report.json").read_text(encoding="utf-8"))
+          summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
+          if summary_path:
+              status = "PASS" if report["passed"] else "FAIL"
+              lines = [
+                  f"### Golden Set Eval Gate ({report['run_id']}) — **{status}**",
+                  "",
+                  "| Metric | Result | Gate |",
+                  "|---|---|---|",
+                  f"| Retrieval Hit Rate | {report['retrieval_hit_rate']*100:.1f}% | >= 85% |",
+                  f"| Answer Correctness | {report['answer_correctness']*100:.1f}% | >= 80% |",
+                  f"| Faithfulness | {report['faithfulness']*100:.1f}% | >= 90% |",
+                  f"| Guardrail Accuracy | {report['guardrail_accuracy']*100:.1f}% | >= 95% |",
+                  f"| Hallucination Rate | {report['hallucination_rate']*100:.1f}% | <= 5% |",
+                  f"| Avg Latency | {report['avg_latency_ms']:.1f} ms | — |",
+              ]
+              if report.get("breaches"):
+                  lines.append("")
+                  lines.append("**Breaches:** " + "; ".join(report["breaches"]))
+              with open(summary_path, "a", encoding="utf-8") as fh:
+                  fh.write("\n".join(lines) + "\n")
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always() && hashFiles('backend/eval-report.json') != ''
+        with:
+          name: golden-set-eval-report
+          path: backend/eval-report.json

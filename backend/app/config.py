@@ -49,6 +49,14 @@ class Settings(BaseSettings):
 
     top_k: int = Field(default=4, gt=0, alias="TOP_K")
     min_score: float = Field(default=0.805, ge=0.0, le=1.0, alias="MIN_SCORE")
+    hybrid_search_enabled: bool = Field(default=True, alias="HYBRID_SEARCH_ENABLED")
+    hybrid_rrf_k: int = Field(default=60, gt=0, alias="HYBRID_RRF_K")
+    unanswered_cluster_threshold: float = Field(
+        default=0.86,
+        ge=0.0,
+        le=1.0,
+        alias="UNANSWERED_CLUSTER_THRESHOLD",
+    )
 
     n8n_webhook_url: str = Field(default="", alias="N8N_WEBHOOK_URL")
     n8n_timeout_seconds: float = Field(default=5.0, gt=0.0, alias="N8N_TIMEOUT_SECONDS")

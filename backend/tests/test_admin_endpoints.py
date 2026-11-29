@@ -214,3 +214,69 @@ def test_admin_stats_and_conversations_endpoints() -> None:
         assert convs.status_code == 200
         assert convs.json()["total"] == 2
         assert len(convs.json()["items"]) == 2
+
+
+def test_admin_tickets_list_and_status_update(monkeypatch) -> None:
+    settings = _settings()
+    app = app_main.create_app(settings)
+    now = datetime.now(timezone.utc)
+    fake_ticket = SimpleNamespace(
+        id=1,
+        ticket_ref="FD-ABCD1234",
+        session_id="s1",
+        question="Can I pledge crypto ETF?",
+        category="faq",
+        reason="low_confidence_score:0.6100",
+        best_score=0.61,
+        webhook_status="sent",
+        webhook_response_code=200,
+        status="open",
+        created_at=now,
+    )
+
+    class _TicketSession:
+        def execute(self, stmt):
+            sql_text = str(stmt).lower()
+            if "count(" in sql_text:
+                return SimpleNamespace(scalar_one=lambda: 1)
+            return SimpleNamespace(scalars=lambda: [fake_ticket])
+
+        def commit(self) -> None:
+            return None
+
+    def _fake_update(session, ticket_ref: str, status: str):
+        if ticket_ref != fake_ticket.ticket_ref:
+            return None
+        fake_ticket.status = status
+        return fake_ticket
+
+    monkeypatch.setattr(app_main, "update_handoff_ticket_status", _fake_update)
+    app.dependency_overrides[app_main.get_settings] = lambda: settings
+    app.dependency_overrides[app_main.get_db_session] = lambda: _TicketSession()
+
+    with TestClient(app) as client:
+        unauth = client.get("/admin/tickets")
+        assert unauth.status_code == 401
+
+        listed = client.get(
+            "/admin/tickets",
+            headers={"X-Admin-Key": "secret-admin-key"},
+        )
+        assert listed.status_code == 200
+        assert listed.json()["total"] == 1
+        assert listed.json()["items"][0]["ticket_ref"] == "FD-ABCD1234"
+
+        patched = client.patch(
+            "/admin/tickets/FD-ABCD1234",
+            json={"status": "resolved"},
+            headers={"X-Admin-Key": "secret-admin-key"},
+        )
+        assert patched.status_code == 200
+        assert patched.json()["status"] == "resolved"
+
+        missing = client.patch(
+            "/admin/tickets/FD-NOTFOUND",
+            json={"status": "resolved"},
+            headers={"X-Admin-Key": "secret-admin-key"},
+        )
+        assert missing.status_code == 404

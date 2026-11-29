@@ -17,9 +17,13 @@ import {
   AdminStatsResponse,
   ConversationLogItem,
   EvalRunSummary,
+  HandoffTicketItem,
+  TicketStatus,
   fetchAdminConversations,
   fetchAdminStats,
+  fetchAdminTickets,
   triggerReingest,
+  updateAdminTicketStatus,
 } from "../api";
 
 const PAGE_SIZE = 10;
@@ -54,8 +58,8 @@ function buildEvalRows(evalRun: EvalRunSummary): EvalMetricRow[] {
     {
       label: "Guardrail Accuracy",
       value: `${(evalRun.guardrail_accuracy * 100).toFixed(1)}%`,
-      passed: evalRun.guardrail_accuracy >= 0.92,
-      target: "≥ 92%",
+      passed: evalRun.guardrail_accuracy >= 0.95,
+      target: "≥ 95%",
     },
     {
       label: "Hallucination Rate",
@@ -84,6 +88,9 @@ export function AdminDashboard() {
   );
   const [stats, setStats] = useState<AdminStatsResponse | null>(null);
   const [logs, setLogs] = useState<ConversationLogItem[]>([]);
+  const [tickets, setTickets] = useState<HandoffTicketItem[]>([]);
+  const [totalTickets, setTotalTickets] = useState(0);
+  const [ticketStatusFilter, setTicketStatusFilter] = useState<TicketStatus | "">("");
   const [totalLogs, setTotalLogs] = useState(0);
   const [offset, setOffset] = useState(0);
   const [categoryFilter, setCategoryFilter] = useState("");
@@ -96,7 +103,7 @@ export function AdminDashboard() {
     setLoading(true);
     setError(null);
     try {
-      const [statsData, convData] = await Promise.all([
+      const [statsData, convData, ticketData] = await Promise.all([
         fetchAdminStats(adminKey),
         fetchAdminConversations({
           limit: PAGE_SIZE,
@@ -104,10 +111,17 @@ export function AdminDashboard() {
           category: categoryFilter || undefined,
           adminKey,
         }),
+        fetchAdminTickets({
+          limit: 15,
+          status: ticketStatusFilter || undefined,
+          adminKey,
+        }),
       ]);
       setStats(statsData);
       setLogs(convData.items);
       setTotalLogs(convData.total);
+      setTickets(ticketData.items);
+      setTotalTickets(ticketData.total);
     } catch (err) {
       setError(
         err instanceof Error ? err.message : "Failed to load admin telemetry."
@@ -115,7 +129,27 @@ export function AdminDashboard() {
     } finally {
       setLoading(false);
     }
-  }, [offset, categoryFilter, adminKey]);
+  }, [offset, categoryFilter, ticketStatusFilter, adminKey]);
+
+  async function handleTicketStatusChange(
+    ticketRef: string,
+    newStatus: TicketStatus
+  ) {
+    try {
+      const updated = await updateAdminTicketStatus(
+        ticketRef,
+        newStatus,
+        adminKey
+      );
+      setTickets((prev) =>
+        prev.map((t) => (t.ticket_ref === ticketRef ? updated : t))
+      );
+    } catch (err) {
+      setError(
+        err instanceof Error ? err.message : "Failed to update ticket status."
+      );
+    }
+  }
 
   useEffect(() => {
     void loadData();
@@ -167,7 +201,7 @@ export function AdminDashboard() {
               type="password"
               value={adminKey}
               onChange={(e) => handleAdminKeyChange(e.target.value)}
-              placeholder="Admin Key (for /ingest)"
+              placeholder="Admin Key (X-Admin-Key)"
               className="w-44 rounded-xl border border-slate-200 bg-slate-50 py-1.5 pl-8 pr-3 text-xs text-slate-800 placeholder:text-slate-400 focus:border-slate-400 focus:bg-white focus:outline-none"
             />
           </div>
@@ -359,7 +393,20 @@ export function AdminDashboard() {
                   {stats.top_unanswered.map((item) => (
                     <tr key={`${item.question}-${item.last_asked_at}`}>
                       <td className="py-2.5 pr-3 text-slate-800">
-                        {item.question}
+                        <div className="flex items-center gap-1.5">
+                          <span>{item.question}</span>
+                          {item.clustering_method === "embedding" && (
+                            <span className="rounded bg-indigo-50 px-1.5 py-0.5 text-[10px] font-medium text-indigo-700">
+                              semantic
+                            </span>
+                          )}
+                        </div>
+                        {item.variants && item.variants.length > 1 && (
+                          <p className="mt-0.5 text-[11px] text-slate-400">
+                            +{item.variants.length - 1} similar phrasing(s):{" "}
+                            {item.variants.slice(1, 3).join(" • ")}
+                          </p>
+                        )}
                       </td>
                       <td className="py-2.5 pr-3 font-semibold text-indigo-700">
                         {item.count}
@@ -374,6 +421,88 @@ export function AdminDashboard() {
             </div>
           )}
         </div>
+      </div>
+
+      {/* Advisor Handoff Tickets */}
+      <div className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
+        <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <h3 className="text-sm font-semibold text-slate-900">
+              Advisor Handoff Tickets ({totalTickets})
+            </h3>
+            <p className="text-xs text-slate-500">
+              Escalations routed via n8n webhook with PII masked
+            </p>
+          </div>
+          <select
+            value={ticketStatusFilter}
+            onChange={(e) =>
+              setTicketStatusFilter(e.target.value as TicketStatus | "")
+            }
+            className="rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs text-slate-700"
+          >
+            <option value="">All Statuses</option>
+            <option value="open">open</option>
+            <option value="in_progress">in_progress</option>
+            <option value="resolved">resolved</option>
+          </select>
+        </div>
+
+        {tickets.length === 0 ? (
+          <p className="rounded-xl bg-slate-50 p-4 text-xs text-slate-500">
+            No handoff tickets found.
+          </p>
+        ) : (
+          <div className="overflow-x-auto">
+            <table className="w-full text-left text-xs">
+              <thead>
+                <tr className="border-b border-slate-200 text-slate-500">
+                  <th className="pb-2 pr-3 font-medium">Ticket</th>
+                  <th className="pb-2 pr-3 font-medium">Masked Question</th>
+                  <th className="pb-2 pr-3 font-medium">Reason</th>
+                  <th className="pb-2 pr-3 font-medium">Webhook</th>
+                  <th className="pb-2 font-medium">Status</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100">
+                {tickets.map((ticket) => (
+                  <tr key={ticket.ticket_ref} className="align-top">
+                    <td className="py-2.5 pr-3 font-mono font-semibold text-indigo-700">
+                      {ticket.ticket_ref}
+                    </td>
+                    <td className="max-w-md py-2.5 pr-3 text-slate-800">
+                      {ticket.question}
+                    </td>
+                    <td className="py-2.5 pr-3 text-slate-500">
+                      {ticket.reason}
+                    </td>
+                    <td className="py-2.5 pr-3">
+                      <span className="rounded-full bg-slate-100 px-2 py-0.5 text-[11px] text-slate-700">
+                        {ticket.webhook_status}
+                      </span>
+                    </td>
+                    <td className="py-2.5">
+                      <select
+                        value={ticket.status}
+                        onChange={(e) =>
+                          void handleTicketStatusChange(
+                            ticket.ticket_ref,
+                            e.target.value as TicketStatus
+                          )
+                        }
+                        className="rounded-lg border border-slate-200 bg-white px-2 py-1 text-[11px] font-medium text-slate-700"
+                      >
+                        <option value="open">open</option>
+                        <option value="in_progress">in_progress</option>
+                        <option value="resolved">resolved</option>
+                      </select>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
       </div>
 
       {/* Conversation Log Viewer */}

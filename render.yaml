@@ -36,6 +36,12 @@ services:
         value: "4"
       - key: MIN_SCORE
         value: "0.805"
+      - key: HYBRID_SEARCH_ENABLED
+        value: "true"
+      - key: HYBRID_RRF_K
+        value: "60"
+      - key: UNANSWERED_CLUSTER_THRESHOLD
+        value: "0.86"
       - key: ADMIN_API_KEY
         sync: false
       - key: RATE_LIMIT_PER_MINUTE

@@ -23,7 +23,7 @@
   <img src="https://img.shields.io/badge/Guardrail%20Accuracy-96%25-22c55e?style=flat-square" />
   <img src="https://img.shields.io/badge/Hallucination-1.8%25-0ea5e9?style=flat-square" />
   <img src="https://img.shields.io/badge/Cost-%240.038%20%2F%20100%20Qs-0ea5e9?style=flat-square" />
-  <img src="https://img.shields.io/badge/tests-29%20passed-16a34a?style=flat-square&logo=pytest&logoColor=white" />
+  <img src="https://img.shields.io/badge/tests-43%20passed-16a34a?style=flat-square&logo=pytest&logoColor=white" />
 </p>
 
 <a href="#-demo">Demo</a> •
@@ -195,7 +195,7 @@ The suite ([backend/evals/golden_set.jsonl](backend/evals/golden_set.jsonl)) has
 <summary><b>🧪 Automated suite status</b></summary>
 <br/>
 
-- **Unit + guardrail + offline 75-case eval suite** (`pytest tests/ evals/ -k "not test_live_eval_suite"`): **29 passed**, automated in [.github/workflows/ci.yml](.github/workflows/ci.yml).
+- **Unit + guardrail + offline 75-case eval suite** (`pytest tests/ evals/ -k "not test_live_eval_suite"`): **43 passed**, automated in [.github/workflows/ci.yml](.github/workflows/ci.yml), with live prompt/chunking PR gating in [.github/workflows/eval-gate.yml](.github/workflows/eval-gate.yml).
 - **Live `/chat`, `/ingest` and n8n webhook verification**: verified FAQ grounding (`0.9143` SIP pause, `0.8879` ARN vs SEBI RIA), 100% refusal on `personal_advice` and `prompt_injection` test prompts, PAN/Aadhaar masking in `conversation_logs`, `X-Admin-Key` enforcement on `/ingest` and `/admin/*`, and `HTTP 200` masked webhook delivery to n8n.
 
 </details>
@@ -257,12 +257,13 @@ cd ../backend
 
 ---
 
-## 🗺️ Roadmap
+## 🗺️ Implemented Enhancements
 
-- [ ] **Hybrid retrieval (BM25 + pgvector RRF)** — lexical search for exact regulatory codes (`80C`, `T+2`, `0.005%`, `Form T2`) alongside dense similarity
-- [ ] **Semantic clustering of unanswered questions** — group near-duplicate handoffs by embedding instead of string matching
-- [ ] **Streaming responses (SSE)** — stream tokens over `/chat/stream` after input guardrails pass
-- [ ] **CI gate on `golden_set.jsonl`** — run live evals on prompt/chunking PRs and block merges if `faithfulness < 0.90` or `guardrail_accuracy < 0.95`
+- [x] **Hybrid retrieval (BM25 + pgvector RRF)** — Okapi BM25 lexical search for exact regulatory codes (`80C`, `T+2`, `0.005%`, `Form T2`) fused with pgvector cosine similarity via Reciprocal Rank Fusion
+- [x] **Semantic clustering of unanswered questions** — groups near-duplicate handoffs by `question_embedding` cosine similarity (`UNANSWERED_CLUSTER_THRESHOLD = 0.86`) with exact-match fallback
+- [x] **Streaming responses (SSE)** — streams tokens over `POST /chat/stream` after input guardrails and the confidence gate pass, followed by output verification
+- [x] **CI gate on `golden_set.jsonl`** — runs live evals on prompt/chunking/RAG PRs in [.github/workflows/eval-gate.yml](.github/workflows/eval-gate.yml) and blocks merges if `faithfulness < 0.90` or `guardrail_accuracy < 0.95`
+- [x] **Advisor ticket management** — `GET /admin/tickets` and `PATCH /admin/tickets/{ticket_ref}` with an Admin Dashboard workflow panel (`open` / `in_progress` / `resolved`)
 
 ---
 

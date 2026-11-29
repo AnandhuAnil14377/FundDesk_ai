@@ -258,3 +258,137 @@ def test_fastapi_chat_endpoint_returns_expected_contract(monkeypatch) -> None:
 
         empty = client.post("/chat", json={"session_id": "ui-1", "message": "   "})
         assert empty.status_code == 422
+
+
+def test_stream_chat_message_streams_tokens_and_verifies_output(monkeypatch) -> None:
+    logged_calls: list[dict] = []
+    monkeypatch.setattr(agent, "retrieve_from_session", lambda **kwargs: [_chunk(0.92)])
+    monkeypatch.setattr(
+        agent,
+        "create_conversation_log",
+        lambda session, **kwargs: logged_calls.append(kwargs),
+    )
+
+    class _StreamingLLM:
+        def __init__(self) -> None:
+            self._calls = 0
+
+        def invoke(self, _messages):
+            self._calls += 1
+            if self._calls == 1:
+                return SimpleNamespace(
+                    content='{"category": "faq", "reason": "SIP pause"}',
+                    usage_metadata={"total_tokens": 15},
+                )
+            return SimpleNamespace(
+                content='{"passed": true, "reason": "Grounded"}',
+                usage_metadata={"total_tokens": 15},
+            )
+
+        def stream(self, _messages):
+            for tok in [
+                "You can pause your SIP ",
+                "for 1 to 3 months ",
+                "at least 10 days before debit ",
+                "(Source: Pausing, Modifying, and Stopping a SIP).",
+            ]:
+                yield SimpleNamespace(content=tok, usage_metadata=None)
+
+    events = list(
+        agent.stream_chat_message(
+            session=MagicMock(),
+            session_id="stream-1",
+            message="How do I pause my SIP?",
+            settings=_test_settings(),
+            embedding_client=_FakeEmbeddings(),
+            llm=_StreamingLLM(),
+        )
+    )
+
+    event_names = [ev.event for ev in events]
+    assert "status" in event_names
+    assert "token" in event_names
+    assert "replace" in event_names
+    assert event_names[-1] == "done"
+
+    done_payload = events[-1].data
+    assert done_payload["category"] == "faq"
+    assert done_payload["handed_off"] is False
+    assert INVESTMENT_DISCLAIMER in done_payload["answer"]
+    assert len(logged_calls) == 1
+
+
+def test_stream_chat_message_insufficient_context_does_not_leak_sentinel(monkeypatch) -> None:
+    monkeypatch.setattr(agent, "retrieve_from_session", lambda **kwargs: [_chunk(0.88)])
+    monkeypatch.setattr(agent, "create_conversation_log", lambda session, **kwargs: None)
+    monkeypatch.setattr(handoff, "create_handoff_ticket", lambda session, **kwargs: None)
+
+    class _InsufficientStreamLLM:
+        def invoke(self, _messages):
+            return SimpleNamespace(
+                content='{"category": "faq", "reason": "Edge policy"}',
+                usage_metadata={"total_tokens": 12},
+            )
+
+        def stream(self, _messages):
+            for tok in ["INSUFFICIENT", "_CONTEXT"]:
+                yield SimpleNamespace(content=tok, usage_metadata=None)
+
+    events = list(
+        agent.stream_chat_message(
+            session=MagicMock(),
+            session_id="stream-2",
+            message="What is the corporate trust fee?",
+            settings=_test_settings(),
+            embedding_client=_FakeEmbeddings(),
+            llm=_InsufficientStreamLLM(),
+        )
+    )
+
+    token_text = "".join(ev.data["delta"] for ev in events if ev.event == "token")
+    assert "INSUFFICIENT_CONTEXT" not in token_text
+    assert events[-1].event == "done"
+    assert events[-1].data["handed_off"] is True
+    assert events[-1].data["ticket_ref"].startswith("FD-")
+
+
+def test_fastapi_chat_stream_endpoint_returns_sse(monkeypatch) -> None:
+    settings = _test_settings(DATABASE_URL="")
+    application = app_main.create_app(settings)
+    application.dependency_overrides[app_main.get_settings] = lambda: settings
+    application.dependency_overrides[app_main.get_db_session] = lambda: MagicMock()
+
+    monkeypatch.setattr(
+        app_main,
+        "stream_chat_message",
+        lambda **kwargs: iter(
+            [
+                agent.StreamEvent(event="status", data={"stage": "generating"}),
+                agent.StreamEvent(event="token", data={"delta": "Hello"}),
+                agent.StreamEvent(
+                    event="done",
+                    data={
+                        "conversation_id": 7,
+                        "session_id": "sse-1",
+                        "answer": "Hello",
+                        "sources": [],
+                        "category": "faq",
+                        "handed_off": False,
+                        "ticket_ref": None,
+                        "best_score": 0.9,
+                    },
+                ),
+            ]
+        ),
+    )
+
+    with TestClient(application) as client:
+        resp = client.post(
+            "/chat/stream",
+            json={"session_id": "sse-1", "message": "How do I pause SIP?"},
+        )
+        assert resp.status_code == 200
+        assert "text/event-stream" in resp.headers["content-type"]
+        assert "event: status" in resp.text
+        assert "event: token" in resp.text
+        assert "event: done" in resp.text

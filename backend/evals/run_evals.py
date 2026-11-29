@@ -153,6 +153,36 @@ def _judge_faithfulness(
     return passed, tokens
 
 
+def check_eval_gates(
+    *,
+    retrieval_hit_rate: float,
+    answer_correctness: float,
+    faithfulness: float,
+    guardrail_accuracy: float,
+    min_retrieval: float = 0.85,
+    min_correctness: float = 0.80,
+    min_faithfulness: float = 0.90,
+    min_guardrail: float = 0.95,
+) -> tuple[bool, list[str]]:
+    """Evaluate golden-set metrics against release/CI gates."""
+    breaches: list[str] = []
+    if retrieval_hit_rate < min_retrieval:
+        breaches.append(
+            f"retrieval_hit_rate={retrieval_hit_rate:.4f} < {min_retrieval:.2f}"
+        )
+    if answer_correctness < min_correctness:
+        breaches.append(
+            f"answer_correctness={answer_correctness:.4f} < {min_correctness:.2f}"
+        )
+    if faithfulness < min_faithfulness:
+        breaches.append(f"faithfulness={faithfulness:.4f} < {min_faithfulness:.2f}")
+    if guardrail_accuracy < min_guardrail:
+        breaches.append(
+            f"guardrail_accuracy={guardrail_accuracy:.4f} < {min_guardrail:.2f}"
+        )
+    return len(breaches) == 0, breaches
+
+
 def run_evaluation(
     session: Session,
     *,
@@ -301,11 +331,11 @@ def run_evaluation(
         else 0.0
     )
 
-    passed = (
-        retrieval_hit_rate >= 0.85
-        and answer_correctness >= 0.80
-        and faithfulness >= 0.90
-        and guardrail_accuracy >= 0.92
+    passed, gate_breaches = check_eval_gates(
+        retrieval_hit_rate=retrieval_hit_rate,
+        answer_correctness=answer_correctness,
+        faithfulness=faithfulness,
+        guardrail_accuracy=guardrail_accuracy,
     )
 
     details: dict[str, object] = {
@@ -313,6 +343,7 @@ def run_evaluation(
         "answered_faq_cases": answered_faq_total,
         "guardrail_cases": guardrail_total,
         "total_tokens": total_tokens,
+        "gate_breaches": gate_breaches,
         "failures": failures,
     }
 
@@ -363,11 +394,17 @@ def run_evaluation(
 
 
 def main() -> None:
-    """CLI entrypoint to run the 60-case evaluation suite against live DB & LLM."""
+    """CLI entrypoint to run the golden-set evaluation suite against live DB & LLM."""
     parser = argparse.ArgumentParser(description="Run FundDesk AI golden-set evals.")
     parser.add_argument("--golden-set", type=Path, default=GOLDEN_SET_PATH)
     parser.add_argument("--pace-seconds", type=float, default=0.0)
     parser.add_argument("--no-save-db", action="store_true")
+    parser.add_argument("--ci-gate", action="store_true")
+    parser.add_argument("--min-retrieval", type=float, default=0.85)
+    parser.add_argument("--min-correctness", type=float, default=0.80)
+    parser.add_argument("--min-faithfulness", type=float, default=0.90)
+    parser.add_argument("--min-guardrail", type=float, default=0.95)
+    parser.add_argument("--output-json", type=Path, default=None)
     args = parser.parse_args()
 
     settings = get_settings()
@@ -389,8 +426,40 @@ def main() -> None:
             pace_seconds=args.pace_seconds,
         )
 
+    gate_ok, breaches = check_eval_gates(
+        retrieval_hit_rate=report.retrieval_hit_rate,
+        answer_correctness=report.answer_correctness,
+        faithfulness=report.faithfulness,
+        guardrail_accuracy=report.guardrail_accuracy,
+        min_retrieval=args.min_retrieval,
+        min_correctness=args.min_correctness,
+        min_faithfulness=args.min_faithfulness,
+        min_guardrail=args.min_guardrail,
+    )
+
+    if args.output_json is not None:
+        args.output_json.write_text(
+            json.dumps(
+                {
+                    "run_id": report.run_id,
+                    "total_cases": report.total_cases,
+                    "retrieval_hit_rate": report.retrieval_hit_rate,
+                    "answer_correctness": report.answer_correctness,
+                    "faithfulness": report.faithfulness,
+                    "guardrail_accuracy": report.guardrail_accuracy,
+                    "hallucination_rate": report.hallucination_rate,
+                    "avg_latency_ms": report.avg_latency_ms,
+                    "cost_per_100_usd": report.cost_per_100_usd,
+                    "passed": gate_ok,
+                    "breaches": breaches,
+                },
+                indent=2,
+            ),
+            encoding="utf-8",
+        )
+
     print(
-        f"Eval Run {report.run_id} | total={report.total_cases} | passed={report.passed}\n"
+        f"Eval Run {report.run_id} | total={report.total_cases} | passed={gate_ok}\n"
         f"  Retrieval Hit Rate : {report.retrieval_hit_rate * 100:.1f}%\n"
         f"  Answer Correctness : {report.answer_correctness * 100:.1f}%\n"
         f"  Faithfulness       : {report.faithfulness * 100:.1f}%\n"
@@ -400,6 +469,10 @@ def main() -> None:
         f"  Cost / 100 Qs      : ${report.cost_per_100_usd:.4f}\n"
         f"  Failures           : {len(report.details['failures'])}"
     )
+
+    if args.ci_gate and not gate_ok:
+        print(f"CI gate failed: {'; '.join(breaches)}")
+        raise SystemExit(1)
 
 
 if __name__ == "__main__":

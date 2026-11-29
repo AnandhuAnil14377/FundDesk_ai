@@ -26,6 +26,7 @@ class ConfiguredEmbeddings:
         self.settings.validate_embedding_credentials()
         self._provider = self.settings.embedding_provider
         self._dim = self.settings.embedding_dim
+        self._query_cache: dict[str, list[float]] = {}
 
         if self._provider == "gemini":
             self._client = GoogleGenerativeAIEmbeddings(
@@ -56,12 +57,18 @@ class ConfiguredEmbeddings:
 
     def embed_query(self, text: str) -> list[float]:
         """Embed a single user question using the configured model and dimension."""
+        cached = self._query_cache.get(text)
+        if cached is not None:
+            return cached
         if self._provider == "gemini":
-            return self._client.embed_query(
+            vector = self._client.embed_query(
                 text,
                 output_dimensionality=self._dim,
             )
-        return self._client.embed_query(text)
+        else:
+            vector = self._client.embed_query(text)
+        self._query_cache[text] = vector
+        return vector
 
 
 def get_embedding_client(settings: Settings | None = None) -> ConfiguredEmbeddings:

@@ -1,33 +1,36 @@
 """FastAPI application exposing FundDesk AI support and admin endpoints."""
 
 from collections import defaultdict, deque
-from collections.abc import AsyncGenerator, Generator
+from collections.abc import AsyncGenerator, Generator, Iterator
 from contextlib import asynccontextmanager
 import hmac
+import json
 import logging
-import re
 import threading
 import time
 from typing import Any, Literal
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from app.agent import handle_chat_message
+from app.agent import handle_chat_message, stream_chat_message
+from app.clustering import cluster_unanswered_questions
 from app.config import Settings, get_settings
 from app.db import (
     ConversationLog,
     EvalRun,
+    HandoffTicket,
     create_db_engine,
     create_session_factory,
     init_db,
     update_conversation_feedback,
+    update_handoff_ticket_status,
 )
-from app.embeddings import get_embedding_client
+from app.embeddings import EmbeddingClient, get_embedding_client
 from app.ingest import ingest_directory
 
 logger = logging.getLogger("funddesk.api")
@@ -121,6 +124,36 @@ class UnansweredGroup(BaseModel):
     count: int
     latest_reason: str | None = None
     last_asked_at: str
+    variants: list[str] = Field(default_factory=list)
+    clustering_method: str = "exact"
+
+
+class HandoffTicketOut(BaseModel):
+    """Advisor escalation ticket summary."""
+
+    ticket_ref: str
+    session_id: str
+    question: str
+    category: str
+    reason: str
+    best_score: float | None = None
+    webhook_status: str
+    webhook_response_code: int | None = None
+    status: str
+    created_at: str
+
+
+class TicketsResponse(BaseModel):
+    """Paginated handoff tickets response."""
+
+    total: int
+    items: list[HandoffTicketOut]
+
+
+class TicketStatusUpdateRequest(BaseModel):
+    """Payload for updating a handoff ticket workflow status."""
+
+    status: Literal["open", "in_progress", "resolved"]
 
 
 class EvalRunOut(BaseModel):
@@ -195,9 +228,16 @@ def get_db_session(
         yield session
 
 
-def _normalize_question_key(text: str) -> str:
-    cleaned = re.sub(r"[^a-z0-9\s]", "", text.lower())
-    return re.sub(r"\s+", " ", cleaned).strip()
+def _maybe_embedding_client(settings: Settings) -> EmbeddingClient | None:
+    """Return configured embedding client when credentials exist, else None."""
+    try:
+        return get_embedding_client(settings)
+    except ValueError:
+        return None
+
+
+def _format_sse(event: str, data: dict[str, Any]) -> str:
+    return f"event: {event}\ndata: {json.dumps(data)}\n\n"
 
 
 def _client_ip(request: Request) -> str:
@@ -243,7 +283,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         CORSMiddleware,
         allow_origins=cfg.cors_origins_list(),
         allow_credentials=False,
-        allow_methods=["GET", "POST", "OPTIONS"],
+        allow_methods=["GET", "POST", "PATCH", "OPTIONS"],
         allow_headers=["Content-Type", "X-Admin-Key"],
     )
 
@@ -305,6 +345,45 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             handed_off=result.handed_off,
             ticket_ref=result.ticket_ref,
             best_score=result.best_score,
+        )
+
+    @application.post("/chat/stream")
+    def chat_stream(
+        request: Request,
+        payload: ChatRequest,
+        session: Session = Depends(get_db_session),
+        app_settings: Settings = Depends(get_settings),
+    ) -> StreamingResponse:
+        """Stream an investor chat response over Server-Sent Events (SSE)."""
+        rate_limiter.check(_client_ip(request))
+        if not payload.message.strip():
+            raise HTTPException(status_code=422, detail="Message must not be empty.")
+
+        cleaned_session_id = payload.session_id.strip()
+
+        def event_generator() -> Iterator[str]:
+            try:
+                for stream_event in stream_chat_message(
+                    session=session,
+                    session_id=cleaned_session_id,
+                    message=payload.message,
+                    settings=app_settings,
+                ):
+                    yield _format_sse(stream_event.event, stream_event.data)
+            except Exception as exc:
+                logger.exception("Unhandled error in /chat/stream: %s", type(exc).__name__)
+                yield _format_sse(
+                    "error",
+                    {"detail": "Internal server error. Please try again shortly."},
+                )
+
+        return StreamingResponse(
+            event_generator(),
+            media_type="text/event-stream",
+            headers={
+                "Cache-Control": "no-cache",
+                "X-Accel-Buffering": "no",
+            },
         )
 
     @application.post("/ingest", response_model=IngestResponse)
@@ -395,26 +474,30 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             else None
         )
 
-        groups: dict[str, dict[str, Any]] = defaultdict(
-            lambda: {"question": "", "count": 0, "latest_reason": None, "last_asked_at": ""}
+        handed_off_logs = [row for row in logs if row.handed_off]
+        needs_fallback_embed = len(handed_off_logs) >= 2 and any(
+            getattr(row, "question_embedding", None) is None
+            for row in handed_off_logs
         )
-        for row in logs:
-            if not row.handed_off:
-                continue
-            key = _normalize_question_key(row.question) or row.question.strip()
-            bucket = groups[key]
-            if bucket["count"] == 0:
-                bucket["question"] = row.question
-                bucket["latest_reason"] = row.handoff_reason
-                bucket["last_asked_at"] = row.created_at.isoformat()
-            bucket["count"] += 1
-
+        embed_client = (
+            _maybe_embedding_client(app_settings) if needs_fallback_embed else None
+        )
+        clusters = cluster_unanswered_questions(
+            logs,
+            embedding_client=embed_client,
+            similarity_threshold=app_settings.unanswered_cluster_threshold,
+            limit=10,
+        )
         top_unanswered = [
-            UnansweredGroup(**item)
-            for item in sorted(
-                groups.values(),
-                key=lambda item: (-item["count"], item["last_asked_at"]),
-            )[:10]
+            UnansweredGroup(
+                question=cluster.question,
+                count=cluster.count,
+                latest_reason=cluster.latest_reason,
+                last_asked_at=cluster.last_asked_at,
+                variants=cluster.variants,
+                clustering_method=cluster.clustering_method,
+            )
+            for cluster in clusters
         ]
 
         latest_eval = session.execute(
@@ -506,6 +589,80 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 )
                 for row in rows
             ],
+        )
+
+    @application.get("/admin/tickets", response_model=TicketsResponse)
+    def admin_tickets(
+        limit: int = Query(default=20, ge=1, le=100),
+        status: Literal["open", "in_progress", "resolved"] | None = Query(default=None),
+        x_admin_key: str | None = Header(default=None, alias="X-Admin-Key"),
+        session: Session = Depends(get_db_session),
+        app_settings: Settings = Depends(get_settings),
+    ) -> TicketsResponse:
+        """Return advisor handoff tickets ordered newest-first."""
+        _require_admin_key(x_admin_key, app_settings)
+
+        stmt = select(HandoffTicket)
+        count_stmt = select(func.count()).select_from(HandoffTicket)
+        if status:
+            stmt = stmt.where(HandoffTicket.status == status)
+            count_stmt = count_stmt.where(HandoffTicket.status == status)
+
+        total = int(session.execute(count_stmt).scalar_one())
+        rows = list(
+            session.execute(
+                stmt.order_by(HandoffTicket.id.desc()).limit(limit)
+            ).scalars()
+        )
+        return TicketsResponse(
+            total=total,
+            items=[
+                HandoffTicketOut(
+                    ticket_ref=row.ticket_ref,
+                    session_id=row.session_id,
+                    question=row.question,
+                    category=row.category,
+                    reason=row.reason,
+                    best_score=row.best_score,
+                    webhook_status=row.webhook_status,
+                    webhook_response_code=row.webhook_response_code,
+                    status=row.status,
+                    created_at=row.created_at.isoformat(),
+                )
+                for row in rows
+            ],
+        )
+
+    @application.patch("/admin/tickets/{ticket_ref}", response_model=HandoffTicketOut)
+    def update_ticket_status(
+        ticket_ref: str,
+        payload: TicketStatusUpdateRequest,
+        x_admin_key: str | None = Header(default=None, alias="X-Admin-Key"),
+        session: Session = Depends(get_db_session),
+        app_settings: Settings = Depends(get_settings),
+    ) -> HandoffTicketOut:
+        """Update handoff ticket status (open, in_progress, resolved)."""
+        _require_admin_key(x_admin_key, app_settings)
+
+        updated = update_handoff_ticket_status(
+            session=session,
+            ticket_ref=ticket_ref.strip().upper(),
+            status=payload.status,
+        )
+        if updated is None:
+            raise HTTPException(status_code=404, detail="Handoff ticket not found.")
+        session.commit()
+        return HandoffTicketOut(
+            ticket_ref=updated.ticket_ref,
+            session_id=updated.session_id,
+            question=updated.question,
+            category=updated.category,
+            reason=updated.reason,
+            best_score=updated.best_score,
+            webhook_status=updated.webhook_status,
+            webhook_response_code=updated.webhook_response_code,
+            status=updated.status,
+            created_at=updated.created_at.isoformat(),
         )
 
     return application

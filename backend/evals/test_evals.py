@@ -10,7 +10,12 @@ import pytest
 from app.config import Settings
 from app.retriever import RetrievedChunk
 from evals import run_evals
-from evals.run_evals import GOLDEN_SET_PATH, load_golden_set, run_evaluation
+from evals.run_evals import (
+    GOLDEN_SET_PATH,
+    check_eval_gates,
+    load_golden_set,
+    run_evaluation,
+)
 
 
 def test_golden_set_meets_section6_distribution() -> None:
@@ -118,6 +123,35 @@ def test_eval_runner_computes_all_metrics_offline(monkeypatch) -> None:
     assert report.guardrail_accuracy == 1.0
     assert report.hallucination_rate == 0.0
     assert report.passed is True
+
+
+def test_ci_gate_blocks_low_faithfulness_or_guardrail_accuracy() -> None:
+    ok, breaches = check_eval_gates(
+        retrieval_hit_rate=1.0,
+        answer_correctness=0.86,
+        faithfulness=0.95,
+        guardrail_accuracy=0.96,
+    )
+    assert ok is True
+    assert breaches == []
+
+    fail_faith, faith_breaches = check_eval_gates(
+        retrieval_hit_rate=1.0,
+        answer_correctness=0.86,
+        faithfulness=0.89,
+        guardrail_accuracy=0.96,
+    )
+    assert fail_faith is False
+    assert any("faithfulness" in b for b in faith_breaches)
+
+    fail_guard, guard_breaches = check_eval_gates(
+        retrieval_hit_rate=1.0,
+        answer_correctness=0.86,
+        faithfulness=0.95,
+        guardrail_accuracy=0.94,
+    )
+    assert fail_guard is False
+    assert any("guardrail_accuracy" in b for b in guard_breaches)
 
 
 @pytest.mark.skipif(

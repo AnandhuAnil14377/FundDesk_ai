@@ -14,7 +14,8 @@ import {
 import {
   ChatResponse,
   SourceCitation,
-  sendChatMessage,
+  StreamStage,
+  streamChatMessage,
   submitFeedback,
 } from "../api";
 
@@ -82,11 +83,19 @@ export function ChatWidget() {
   ]);
   const [input, setInput] = useState("");
   const [isLoading, setIsLoading] = useState(false);
+  const [streamStage, setStreamStage] = useState<StreamStage | null>(null);
   const bottomRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: "smooth" });
-  }, [messages, isLoading]);
+  }, [messages, isLoading, streamStage]);
+
+  const stageLabel: Record<StreamStage, string> = {
+    guardrails: "Checking input guardrails & masking PII...",
+    retrieving: "Searching verified docs (BM25 + pgvector)...",
+    generating: "Streaming grounded answer...",
+    verifying: "Auditing compliance & citations...",
+  };
 
   async function submitQuestion(rawQuestion: string) {
     const trimmed = rawQuestion.trim();
@@ -97,14 +106,55 @@ export function ChatWidget() {
       role: "user",
       content: trimmed,
     };
+    const botId = `bot-${Date.now()}`;
     setMessages((prev) => [...prev, userMsg]);
     setInput("");
     setIsLoading(true);
+    setStreamStage("guardrails");
+
+    let streamBubbleAdded = false;
+    const ensureBubble = (initialText: string) => {
+      if (!streamBubbleAdded) {
+        streamBubbleAdded = true;
+        setMessages((prev) => [
+          ...prev,
+          {
+            id: botId,
+            role: "assistant",
+            content: initialText,
+            feedback: null,
+          },
+        ]);
+      }
+    };
 
     try {
-      const data: ChatResponse = await sendChatMessage(sessionId, trimmed);
-      const botMsg: ChatMessage = {
-        id: `bot-${Date.now()}`,
+      const data: ChatResponse = await streamChatMessage(sessionId, trimmed, {
+        onStatus: (stage) => setStreamStage(stage),
+        onToken: (delta) => {
+          if (!streamBubbleAdded) {
+            ensureBubble(delta);
+          } else {
+            setMessages((prev) =>
+              prev.map((m) =>
+                m.id === botId ? { ...m, content: m.content + delta } : m
+              )
+            );
+          }
+        },
+        onReplace: (answer) => {
+          if (!streamBubbleAdded) {
+            ensureBubble(answer);
+          } else {
+            setMessages((prev) =>
+              prev.map((m) => (m.id === botId ? { ...m, content: answer } : m))
+            );
+          }
+        },
+      });
+
+      const finalMsg: ChatMessage = {
+        id: botId,
         role: "assistant",
         content: data.answer,
         conversationId: data.conversation_id,
@@ -115,21 +165,34 @@ export function ChatWidget() {
         bestScore: data.best_score,
         feedback: null,
       };
-      setMessages((prev) => [...prev, botMsg]);
+
+      if (streamBubbleAdded) {
+        setMessages((prev) =>
+          prev.map((m) => (m.id === botId ? finalMsg : m))
+        );
+      } else {
+        setMessages((prev) => [...prev, finalMsg]);
+      }
     } catch (err) {
       const message =
         err instanceof Error ? err.message : "Unable to reach FundDesk AI.";
-      setMessages((prev) => [
-        ...prev,
-        {
-          id: `err-${Date.now()}`,
-          role: "assistant",
-          content: message,
-          isError: true,
-        },
-      ]);
+      setMessages((prev) => {
+        const filtered = streamBubbleAdded
+          ? prev.filter((m) => m.id !== botId)
+          : prev;
+        return [
+          ...filtered,
+          {
+            id: `err-${Date.now()}`,
+            role: "assistant",
+            content: message,
+            isError: true,
+          },
+        ];
+      });
     } finally {
       setIsLoading(false);
+      setStreamStage(null);
     }
   }
 
@@ -337,7 +400,9 @@ export function ChatWidget() {
               <Bot className="h-4 w-4 animate-pulse" />
             </div>
             <div className="rounded-2xl border border-slate-200 bg-slate-50 px-4 py-2.5 text-xs">
-              Checking guardrails &amp; searching verified docs...
+              {streamStage
+                ? stageLabel[streamStage]
+                : "Checking guardrails & searching verified docs..."}
             </div>
           </div>
         )}

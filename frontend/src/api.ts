@@ -21,6 +21,40 @@ export interface UnansweredGroup {
   count: number;
   latest_reason: string | null;
   last_asked_at: string;
+  variants?: string[];
+  clustering_method?: string;
+}
+
+export type TicketStatus = "open" | "in_progress" | "resolved";
+
+export interface HandoffTicketItem {
+  ticket_ref: string;
+  session_id: string;
+  question: string;
+  category: string;
+  reason: string;
+  best_score: number | null;
+  webhook_status: string;
+  webhook_response_code: number | null;
+  status: TicketStatus;
+  created_at: string;
+}
+
+export interface TicketsResponse {
+  total: number;
+  items: HandoffTicketItem[];
+}
+
+export type StreamStage =
+  | "guardrails"
+  | "retrieving"
+  | "generating"
+  | "verifying";
+
+export interface StreamChatCallbacks {
+  onStatus?: (stage: StreamStage) => void;
+  onToken?: (delta: string) => void;
+  onReplace?: (answer: string) => void;
 }
 
 export interface EvalRunSummary {
@@ -112,6 +146,89 @@ export async function sendChatMessage(
   return (await response.json()) as ChatResponse;
 }
 
+export async function streamChatMessage(
+  sessionId: string,
+  message: string,
+  callbacks: StreamChatCallbacks = {}
+): Promise<ChatResponse> {
+  const response = await fetch(`${API_BASE_URL}/chat/stream`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Accept: "text/event-stream",
+    },
+    body: JSON.stringify({ session_id: sessionId, message }),
+  });
+
+  if (!response.ok) {
+    const detail = await response.text();
+    throw new Error(
+      `Chat stream failed (${response.status}): ${detail || response.statusText}`
+    );
+  }
+
+  if (!response.body) {
+    return sendChatMessage(sessionId, message);
+  }
+
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+  let finalPayload: ChatResponse | null = null;
+
+  const processBlock = (block: string) => {
+    const lines = block.split(/\r?\n/);
+    let eventName = "message";
+    const dataLines: string[] = [];
+
+    for (const line of lines) {
+      if (line.startsWith("event:")) {
+        eventName = line.slice(6).trim();
+      } else if (line.startsWith("data:")) {
+        dataLines.push(line.slice(5).trim());
+      }
+    }
+    if (dataLines.length === 0) return;
+
+    const payload = JSON.parse(dataLines.join("\n")) as Record<string, unknown>;
+    if (eventName === "status" && typeof payload.stage === "string") {
+      callbacks.onStatus?.(payload.stage as StreamStage);
+    } else if (eventName === "token" && typeof payload.delta === "string") {
+      callbacks.onToken?.(payload.delta);
+    } else if (eventName === "replace" && typeof payload.answer === "string") {
+      callbacks.onReplace?.(payload.answer);
+    } else if (eventName === "error") {
+      throw new Error(
+        typeof payload.detail === "string"
+          ? payload.detail
+          : "Streaming response failed."
+      );
+    } else if (eventName === "done") {
+      finalPayload = payload as unknown as ChatResponse;
+    }
+  };
+
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true });
+    const parts = buffer.split(/\r?\n\r?\n/);
+    buffer = parts.pop() ?? "";
+    for (const part of parts) {
+      if (part.trim()) processBlock(part);
+    }
+  }
+
+  if (buffer.trim()) {
+    processBlock(buffer);
+  }
+
+  if (!finalPayload) {
+    throw new Error("Stream ended without a completion payload.");
+  }
+  return finalPayload;
+}
+
 export async function submitFeedback(
   conversationId: number,
   rating: 1 | -1,
@@ -190,4 +307,49 @@ export async function triggerReingest(
     );
   }
   return (await response.json()) as IngestResponse;
+}
+
+export async function fetchAdminTickets(params: {
+  limit?: number;
+  status?: TicketStatus;
+  adminKey?: string;
+}): Promise<TicketsResponse> {
+  const query = new URLSearchParams();
+  query.set("limit", String(params.limit ?? 15));
+  if (params.status) query.set("status", params.status);
+
+  const response = await fetch(
+    `${API_BASE_URL}/admin/tickets?${query.toString()}`,
+    { headers: adminHeaders(params.adminKey) }
+  );
+  if (!response.ok) {
+    throw new Error(
+      response.status === 401
+        ? "Admin API key required or invalid (401)."
+        : `Failed to load handoff tickets (${response.status})`
+    );
+  }
+  return (await response.json()) as TicketsResponse;
+}
+
+export async function updateAdminTicketStatus(
+  ticketRef: string,
+  status: TicketStatus,
+  adminKey: string
+): Promise<HandoffTicketItem> {
+  const response = await fetch(
+    `${API_BASE_URL}/admin/tickets/${encodeURIComponent(ticketRef)}`,
+    {
+      method: "PATCH",
+      headers: {
+        "Content-Type": "application/json",
+        ...adminHeaders(adminKey),
+      },
+      body: JSON.stringify({ status }),
+    }
+  );
+  if (!response.ok) {
+    throw new Error(`Failed to update ticket (${response.status})`);
+  }
+  return (await response.json()) as HandoffTicketItem;
 }

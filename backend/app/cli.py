@@ -14,8 +14,12 @@ def format_results(question: str, chunks: list[RetrievedChunk]) -> str:
         return "\n".join(lines)
 
     for rank, chunk in enumerate(chunks, start=1):
+        extra = ""
+        if chunk.rrf_score is not None:
+            bm25_val = chunk.bm25_score if chunk.bm25_score is not None else 0.0
+            extra = f" | bm25={bm25_val:.4f} | rrf={chunk.rrf_score:.6f}"
         lines.append(
-            f"[{rank}] score={chunk.score:.4f} | "
+            f"[{rank}] score={chunk.score:.4f}{extra} | "
             f"doc={chunk.doc_title} | section={chunk.section_heading} | "
             f"source={chunk.source_path}#chunk-{chunk.chunk_index}"
         )

@@ -87,3 +87,97 @@ def test_cli_main_prints_top_chunks(monkeypatch, capsys) -> None:
     assert "score=0.8842" in captured.out
     assert "Exit Load Policy" in captured.out
     assert "Commonly 1% if redeemed within 12 months." in captured.out
+
+
+def test_tokenize_for_bm25_preserves_regulatory_codes() -> None:
+    tokens = retriever.tokenize_for_bm25(
+        "Section 80C ELSS lock-in, T+2 redemption, 0.005% stamp duty, Form T2"
+    )
+    assert "80c" in tokens
+    assert "t+2" in tokens
+    assert "0.005%" in tokens
+    assert "0.005" in tokens
+    assert "t2" in tokens
+
+
+def test_hybrid_rrf_boosts_exact_regulatory_code_chunk(monkeypatch) -> None:
+    dense_chunk = SimpleNamespace(
+        id=1,
+        doc_id="07_redemption",
+        doc_title="Redemption Process",
+        section_heading="General",
+        source_path="07_redemption.md",
+        chunk_index=0,
+        content="Mutual fund redemptions follow standard settlement cycles.",
+        embedding=[0.9, 0.1],
+    )
+    exact_code_chunk = SimpleNamespace(
+        id=2,
+        doc_id="10_elss",
+        doc_title="ELSS Lock-In and Tax Saving",
+        section_heading="Section 80C",
+        source_path="10_elss.md",
+        chunk_index=0,
+        content="Investments qualify under Section 80C up to Rs 1.5 lakh and Form T2 is not used.",
+        embedding=[0.85, 0.15],
+    )
+
+    # Dense search puts general chunk #1, exact code chunk #2
+    monkeypatch.setattr(
+        retriever,
+        "search_similar_chunks",
+        lambda session, query_embedding, top_k: [
+            (dense_chunk, 0.91),
+            (exact_code_chunk, 0.87),
+        ],
+    )
+    monkeypatch.setattr(
+        retriever,
+        "fetch_all_chunks",
+        lambda session: [dense_chunk, exact_code_chunk],
+    )
+
+    hybrid_results = retrieve_from_session(
+        session=MagicMock(),
+        embedding_client=_FakeEmbeddings(),
+        question="What is the Section 80C rule and Form T2?",
+        top_k=2,
+        hybrid=True,
+    )
+    assert hybrid_results[0].doc_id == "10_elss"
+    assert hybrid_results[0].bm25_score is not None and hybrid_results[0].bm25_score > 0
+    assert hybrid_results[0].rrf_score is not None
+
+    dense_only = retrieve_from_session(
+        session=MagicMock(),
+        embedding_client=_FakeEmbeddings(),
+        question="What is the Section 80C rule and Form T2?",
+        top_k=2,
+        hybrid=False,
+    )
+    assert dense_only[0].doc_id == "07_redemption"
+
+
+def test_cli_main_prints_hybrid_metrics_when_present(monkeypatch, capsys) -> None:
+    sample = [
+        RetrievedChunk(
+            chunk_id=1,
+            doc_id="10_elss",
+            doc_title="ELSS Tax Saving",
+            section_heading="80C",
+            source_path="10_elss.md",
+            chunk_index=0,
+            content="Section 80C deduction up to 1.5 lakh.",
+            score=0.89,
+            dense_score=0.89,
+            bm25_score=2.45,
+            rrf_score=0.032787,
+        )
+    ]
+    monkeypatch.setattr(cli, "retrieve_top_chunks", lambda question, top_k: sample)
+    exit_code = cli.main(["80C deduction", "--top-k", "1"])
+    captured = capsys.readouterr()
+
+    assert exit_code == 0
+    assert "bm25=2.4500" in captured.out
+    assert "rrf=0.032787" in captured.out
