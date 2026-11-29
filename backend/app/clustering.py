@@ -16,7 +16,7 @@ def normalize_question_key(text: str) -> str:
 
 def cosine_similarity(vec_a: Sequence[float], vec_b: Sequence[float]) -> float:
     """Compute cosine similarity between two equal-length embedding vectors."""
-    if not vec_a or not vec_b or len(vec_a) != len(vec_b):
+    if vec_a is None or vec_b is None or len(vec_a) == 0 or len(vec_a) != len(vec_b):
         return 0.0
     dot = sum(float(a) * float(b) for a, b in zip(vec_a, vec_b))
     norm_a = math.sqrt(sum(float(a) * float(a) for a in vec_a))

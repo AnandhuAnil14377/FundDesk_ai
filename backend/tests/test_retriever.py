@@ -181,3 +181,50 @@ def test_cli_main_prints_hybrid_metrics_when_present(monkeypatch, capsys) -> Non
     assert exit_code == 0
     assert "bm25=2.4500" in captured.out
     assert "rrf=0.032787" in captured.out
+
+
+def test_hybrid_rrf_handles_numpy_array_embeddings_from_pgvector(monkeypatch) -> None:
+    import numpy as np
+
+    dense_chunk = SimpleNamespace(
+        id=1,
+        doc_id="07_redemption",
+        doc_title="Redemption Process",
+        section_heading="General",
+        source_path="07_redemption.md",
+        chunk_index=0,
+        content="Redemption proceeds settle in T+2 working days.",
+        embedding=np.array([0.9, 0.1], dtype=float),
+    )
+    bm25_only_chunk = SimpleNamespace(
+        id=2,
+        doc_id="10_elss",
+        doc_title="ELSS Lock-In",
+        section_heading="80C",
+        source_path="10_elss.md",
+        chunk_index=0,
+        content="Section 80C deduction limit is Rs 1.5 lakh.",
+        embedding=np.array([0.25, 0.75], dtype=float),
+    )
+
+    monkeypatch.setattr(
+        retriever,
+        "search_similar_chunks",
+        lambda session, query_embedding, top_k: [(dense_chunk, 0.85)],
+    )
+    monkeypatch.setattr(
+        retriever,
+        "fetch_all_chunks",
+        lambda session: [dense_chunk, bm25_only_chunk],
+    )
+
+    results = retrieve_from_session(
+        session=MagicMock(),
+        embedding_client=_FakeEmbeddings(),
+        question="Section 80C deduction",
+        top_k=2,
+        hybrid=True,
+    )
+
+    assert len(results) == 2
+    assert any(r.doc_id == "10_elss" and r.score > 0.9 for r in results)

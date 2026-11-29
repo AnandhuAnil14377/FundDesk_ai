@@ -86,7 +86,7 @@ def _safe_query_embedding(
 ) -> list[float] | None:
     try:
         vec = embed_client.embed_query(text)
-        return [float(v) for v in vec] if vec else None
+        return [float(v) for v in vec] if vec is not None and len(vec) > 0 else None
     except Exception:
         return None
 
